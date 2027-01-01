@@ -100,3 +100,20 @@ python -m unittest discover -s tests
 ```
 
 The fixtures are `spec/vectors.json` at the repo root, generated from the JavaScript reference.
+
+## Standard x402 v2 clients
+
+Since 0.2.0 the 402 carries the spec's `PAYMENT-REQUIRED` header, a proof is read from `PAYMENT-SIGNATURE` first and `X-PAYMENT` second, and a sale answers with `PAYMENT-RESPONSE`. Before that only CoinPay's own payer could buy from this port.
+
+If CoinPay does not answer a settlement the buyer gets `503` with `status: "settlement_pending"` and no offer, because the money may already have moved. Sending the same proof again returns the pass.
+
+## Reporting to CrawlProof
+
+```python
+from x402_gateway.reporting import Reporter
+
+report = Reporter("your-gateway-id", secret=SECRET, outbox="/var/lib/shop/x402-outbox.jsonl")
+gateway = Gateway(..., on_sale=report.on_sale, on_event=report.on_event)
+```
+
+Sales and counts show up under Stats, Conversions, Machine sales. A sale is on disk before the buyer has its pass and is sent in the background, so CrawlProof being down never slows or blocks a sale. Proofs, pass tokens, wallets, addresses and user agents are never sent. Use one outbox file per process.

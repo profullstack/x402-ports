@@ -145,7 +145,10 @@ def _from_base64(s: str) -> str:
 
 
 def decode_payment(header: Optional[str]) -> Optional[Any]:
-    """The proof out of an X-PAYMENT header, or None if it is not base64 JSON."""
+    """The proof out of a PAYMENT-SIGNATURE or X-PAYMENT header, or None if it is not base64 JSON.
+
+    A spec v2 client nests what it chose in ``accepted``; CoinPay reads ``network``
+    and ``scheme`` at the top level, so they are lifted there."""
     if not header:
         return None
     try:
@@ -153,6 +156,13 @@ def decode_payment(header: Optional[str]) -> Optional[Any]:
     except (ValueError, binascii.Error, UnicodeDecodeError):
         return None
     if isinstance(parsed, dict):
+        chosen = parsed.get("accepted")
+        if isinstance(chosen, dict):
+            parsed = dict(parsed)
+            for key in ("network", "scheme"):
+                if not parsed.get(key) and chosen.get(key):
+                    parsed[key] = chosen[key]
+            parsed.setdefault("x402Version", 2)
         return _lift_nano(parsed)
     return parsed if isinstance(parsed, list) else None
 
@@ -489,38 +499,53 @@ def _urllib_post(url: str, headers: Mapping[str, str], body: str) -> Tuple[int, 
         return e.code, e.read().decode("utf-8", "replace")
 
 
-def verify_and_settle(payment: Any, expected: Mapping[str, str], api_key: str, base_url: str, post: Poster) -> Dict[str, Any]:
-    """Verify, then settle. ``{"ok": True, "payer", "ref"}`` or ``{"ok": False, "reason", "replay"}``."""
-
-    def call(path: str, body: Any) -> Tuple[int, Dict[str, Any]]:
-        status, text = post(f"{base_url}{path}", {"content-type": "application/json", "x-api-key": api_key}, json.dumps(body))
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = {}
-        return status, data if isinstance(data, dict) else {}
-
-    vs, v = call("/api/x402/verify", {"payment": payment, "expected": expected})
-    if not v.get("valid"):
-        reason = str(v.get("error", v.get("reason", f"verify failed ({vs})")))
-        return {"ok": False, "reason": reason, "replay": bool(re.search(r"already used|replay", reason, re.I))}
-    ss, s = call("/api/x402/settle", {"payment": payment})
-    if not s.get("settled"):
-        reason = str(s.get("error", f"settle failed ({ss})"))
-        return {"ok": False, "reason": reason, "replay": bool(re.search(r"already settled|already being settled", reason, re.I))}
-    return {"ok": True, "payer": _get(v, "payment", "from"), "ref": s.get("txHash") or nonce_of(payment)}
+def encode_header(value: Any) -> str:
+    """A PAYMENT-* header value: base64 JSON."""
+    return base64.b64encode(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).decode("ascii")
 
 
-def settle_again(payment: Any, api_key: str, base_url: str, post: Poster) -> bool:
-    """Whether the proof has already been paid, when a settle is asked about twice."""
-    _, text = post(f"{base_url}/api/x402/settle", {"content-type": "application/json", "x-api-key": api_key}, json.dumps({"payment": payment}))
+def _ask_coinpay(post: Poster, url: str, api_key: str, body: Any) -> Tuple[int, Dict[str, Any], bool]:
+    """``(status, json, down)``. ``down`` means no usable verdict: no answer at all, or a 5xx."""
+    try:
+        status, text = post(url, {"content-type": "application/json", "x-api-key": api_key}, json.dumps(body))
+    except Exception:  # noqa: BLE001 - a timeout, a reset, a DNS failure: all "nobody answered"
+        return 0, {}, True
     try:
         data = json.loads(text)
     except ValueError:
         data = {}
-    if not isinstance(data, dict):
-        data = {}
-    return bool(data.get("settled")) or bool(re.search(r"already settled", str(data.get("error", "")), re.I))
+    return status, data if isinstance(data, dict) else {}, status >= 500
+
+
+def verify_and_settle(payment: Any, expected: Mapping[str, str], api_key: str, base_url: str, post: Poster) -> Dict[str, Any]:
+    """Verify, then settle. ``{"ok": True, "payer", "ref"}`` or ``{"ok": False, "reason", "replay"}``.
+
+    ``unavailable`` is an outage before any money was asked to move. ``pending`` is one
+    after: the transfer may have been broadcast, so the buyer must not be quoted again."""
+    vs, v, down = _ask_coinpay(post, f"{base_url}/api/x402/verify", api_key, {"payment": payment, "expected": expected})
+    if down:
+        return {"ok": False, "unavailable": True, "reason": "The payment service did not answer.", "replay": False}
+    if not v.get("valid"):
+        reason = str(v.get("error", v.get("reason", f"verify failed ({vs})")))
+        return {"ok": False, "reason": reason, "replay": bool(re.search(r"already used|replay", reason, re.I))}
+    ss, s, down = _ask_coinpay(post, f"{base_url}/api/x402/settle", api_key, {"payment": payment})
+    if down:
+        return {"ok": False, "pending": True, "reason": "No answer came back from settlement.", "replay": False}
+    if not s.get("settled"):
+        reason = str(s.get("error", f"settle failed ({ss})"))
+        return {"ok": False, "reason": reason, "replay": bool(re.search(r"already settled|already being settled", reason, re.I))}
+    return {"ok": True, "payer": _get(v, "payment", "from"), "ref": s.get("txHash") or nonce_of(payment), "tx": s.get("txHash")}
+
+
+def settlement_state(payment: Any, api_key: str, base_url: str, post: Poster) -> str:
+    """``settled``, ``pending`` (nobody can say yet) or ``no``, for a proof CoinPay has seen before."""
+    _, data, down = _ask_coinpay(post, f"{base_url}/api/x402/settle", api_key, {"payment": payment})
+    reason = str(data.get("error", ""))
+    if data.get("settled") or re.search(r"already settled(?! another)", reason, re.I):
+        return "settled"
+    if down or re.search(r"already being settled|pending_confirmation|settlement_failed", reason, re.I):
+        return "pending"
+    return "no"
 
 
 def wants_html(accept: Optional[str]) -> bool:
@@ -555,6 +580,9 @@ class Gateway:
     :param page: ``(ctx) -> html``, a custom sales page
     :param contact: mailto: or URL for bulk deals
     :param on_sale: ``(sale_dict) -> None``, accounting hook; an exception here never costs a buyer the pass
+    :param on_event: ``(event_dict) -> None``, lifecycle reports: challenge, proof, verified, failed, unavailable,
+        pending, pass_use, recovered (``sale`` is one whose first settlement answer was lost). Exceptions are ignored.
+        :class:`x402_gateway.reporting.Reporter` takes both hooks
     :param nano: opt-in XNO, ``{"pay_to": "nano_…", "rate": …, "rpc_url": …, "claims": …}``: a checksum-valid
         payee, the price of 1 XNO in ``currency`` (a number or a callable), the operator's own Nano node (https,
         or http on localhost) and a claims store that survives restarts (:class:`x402_gateway.nano.FileClaims`).
@@ -588,6 +616,7 @@ class Gateway:
         page: Optional[Callable[[Dict[str, Any]], str]] = None,
         contact: str = "",
         on_sale: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         nano: Optional[Mapping[str, Any]] = None,
         post: Poster = _urllib_post,
         now: Callable[[], int] = lambda: int(time.time()),
@@ -615,6 +644,7 @@ class Gateway:
         self.is_paid_agent = is_paid_agent or (lambda ua: is_training_agent(ua, self.training))
         self.contact = contact or ""
         self.on_sale = on_sale
+        self.on_event = on_event
         self.nano = normalise_nano(nano)
         self.post = post
         self.now = now
@@ -737,12 +767,50 @@ class Gateway:
         m = _BEARER.match(request.header("authorization") or "")
         return m.group(1) if m else None
 
+    def _emit(self, kind: str, **extra: Any) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event({"type": kind, **extra})
+        except Exception:  # noqa: BLE001 - a report must never break a request
+            pass
+
+    def _quote_id(self, request: Request) -> str:
+        """One per caller and UTC day, so asking ten times is one quote. Keyed: it names nobody."""
+        day = datetime.fromtimestamp(int(self.now()), tz=timezone.utc).strftime("%Y-%m-%d")
+        text = f"quote:{client_ip(request)}:{request.header('user-agent') or ''}:{day}"
+        return "q_" + hmac.new((self.secret or "unsigned").encode(), text.encode(), hashlib.sha256).hexdigest()[:32]
+
+    def _ask(self, days: int, error: str, status: int = 402) -> Response:
+        """A 402 with the offer in the body and in the spec's PAYMENT-REQUIRED header."""
+        offer = self.offer(days)
+        headers: Dict[str, str] = {}
+        if self.enabled:
+            headers["payment-required"] = self._required(offer, days, error)
+        return self._json(self.receipt(days, error=error), status, headers)
+
+    def _required(self, offer: Mapping[str, Any], days: int, error: Optional[str] = None) -> str:
+        first = offer["accepts"][0]
+        keep = ("scheme", "network", "amount", "asset", "payTo", "maxTimeoutSeconds", "extra")
+        body: Dict[str, Any] = {"x402Version": 2}
+        if error:
+            body["error"] = error
+        body["resource"] = {
+            "url": f"{self.buy_url}?days={days}" if days > 1 else self.buy_url,
+            "description": first.get("description", ""),
+            "mimeType": first.get("mimeType", "application/json"),
+        }
+        body["accepts"] = [{k: a[k] for k in keep if k in a} for a in offer["accepts"]]
+        return encode_header(body)
+
     # -- the sale ---------------------------------------------------------
 
     def sell(self, request: Request) -> Response:
         """Answer one request with the sale: a pass as the body of a 200, or a 402 with the offer."""
         ua = request.header("user-agent") or ""
-        proof_header = request.header("x-payment")
+        # The spec's header first, then the one CoinPay's payer has always sent.
+        proof_header = request.header("payment-signature") or request.header("x-payment")
+        quote_id = self._quote_id(request)
         asked = self._days_from(request)
 
         if proof_header:
@@ -750,24 +818,23 @@ class Gateway:
                 return self._json(self.receipt(asked, error="Payments are not switched on here."), 402)
             payment = decode_payment(proof_header)
             if payment is None:
-                return self._json(self.receipt(asked, error="X-PAYMENT is not base64 JSON."), 402)
+                return self._ask(asked, "X-PAYMENT is not base64 JSON.")
             unit = expected_for(payment, self.offer(1))
             if unit is None:
-                return self._json(self.receipt(asked, error="Proof does not match an offered network."), 402)
+                return self._ask(asked, "Proof does not match an offered network.")
             days = days_paid(paid_value_of(payment), unit["amount"], self.max_days)
             if not days:
-                return self._json(
-                    self.receipt(
-                        asked,
-                        error=f"Pay a whole number of days: {unit['amount']} per day in the token's smallest unit, up to {self.max_days} days. Add ?days=<n> to {self.buy_url} for the offer.",
-                    ),
-                    402,
+                return self._ask(
+                    asked,
+                    f"Pay a whole number of days: {unit['amount']} per day in the token's smallest unit, up to {self.max_days} days. Add ?days=<n> to {self.buy_url} for the offer.",
                 )
             expected = expected_for(payment, self.offer(days)) or unit
             term = days * self.pass_minutes * 60
             now = int(self.now())
             # A Nano proof is read on the operator's own node and claimed here; CoinPay is not asked.
             direct = bool(self.nano) and str(payment.get("network") or "").lower() == "nano"
+            about = {"user_agent": ua, "network": payment.get("network"), "quote_id": quote_id}
+            self._emit("proof", **about)
             if direct:
                 # Held to exactly `days` times the per-term raw the days were counted from, so a rate
                 # read that fails or moves between the two offers can never sell N terms for one.
@@ -776,8 +843,13 @@ class Gateway:
             else:
                 result = verify_and_settle(payment, expected, self.coinpay_api_key, self.coinpay_base_url, self.post)
 
+            if result["ok"] or result.get("pending"):
+                self._emit("verified", **about)
+
             expires_at: Optional[int] = None
             replayed = False
+            unsure = bool(result.get("pending"))
+            valid_before = None if direct else valid_before_of(payment)
             if result["ok"]:
                 expires_at = now + term
             elif result.get("replay") and direct:
@@ -787,34 +859,61 @@ class Gateway:
                     expires_at = result["claimedAt"] + term
                     replayed = True
             elif result.get("replay"):
-                paid = settle_again(payment, self.coinpay_api_key, self.coinpay_base_url, self.post)
-                valid_before = valid_before_of(payment)
-                if paid and valid_before:
+                state = settlement_state(payment, self.coinpay_api_key, self.coinpay_base_url, self.post)
+                if state == "settled" and valid_before:
                     expires_at = min(now + term, valid_before + term)
                     replayed = True
+                unsure = state == "pending"
+            # Nobody knows yet whether the money moved: say so and quote no price, because a
+            # client that reads an offer pays it. Once the authorization has expired the
+            # transfer can no longer happen and a fresh offer is safe.
+            if not expires_at and (result.get("unavailable") or (unsure and not (valid_before and valid_before + 60 < now))):
+                out = bool(result.get("unavailable"))
+                self._emit("unavailable" if out else "pending", **about)
+                return self._json(
+                    {
+                        "error": "The payment service did not answer, so this payment was not taken. Send the same proof again shortly."
+                        if out
+                        else "This payment is still settling. Do not sign another one: send this same proof again and it is answered with the pass if the money moved.",
+                        "status": "payment_not_checked" if out else "settlement_pending",
+                        "reference": nonce_of(payment),
+                        "retry_after_seconds": 10,
+                    },
+                    503,
+                    {"retry-after": "10"},
+                )
             if not expires_at or expires_at <= now:
-                return self._json(self.receipt(days, error=result.get("reason") or "Payment could not be settled."), 402)
+                self._emit("failed", **about)
+                return self._ask(days, result.get("reason") or "Payment could not be settled.")
 
             ref = nonce_of(payment) or result.get("ref")
             minted = mint_pass(self.secret, ref, expires_at, now)
             expires = _iso(minted["expires_at"])
+            sold = {
+                "payer": result.get("payer"),
+                "ref": ref,
+                "token": minted["token"],
+                "expires_at": expires,
+                "user_agent": ua,
+                "price_cents": self.price_cents,
+                "days": days,
+                "total_cents": self.price_cents * days,
+                "currency": self.currency,
+                "source": "nano" if direct else "x402",
+                "network": payment.get("network"),
+                "asset": expected.get("asset") or ("XNO" if direct else None),
+                "atomic_amount": str(expected["amount"]),
+                "decimals": 30 if direct else 6,
+                "quote_id": quote_id,
+            }
             if self.on_sale and not replayed:
                 try:
-                    self.on_sale(
-                        {
-                            "payer": result.get("payer"),
-                            "ref": ref,
-                            "token": minted["token"],
-                            "expires_at": expires,
-                            "user_agent": ua,
-                            "price_cents": self.price_cents,
-                            "days": days,
-                            "total_cents": self.price_cents * days,
-                            "currency": self.currency,
-                        }
-                    )
+                    self.on_sale(sold)
                 except Exception:  # noqa: BLE001 - accounting must never cost a buyer the pass
                     pass
+            if replayed:
+                # Usually already reported, but not when the first answer was lost. Dedupe on ref.
+                self._emit("recovered", sale=sold, **about)
             return self._json(
                 {
                     "ok": True,
@@ -827,12 +926,27 @@ class Gateway:
                     "use": f'curl -H "{self.header}: {minted["token"]}" {self.site_url}/',
                 },
                 200,
-                {self.header: minted["token"], f"{self.header}-expires": expires},
+                {
+                    self.header: minted["token"],
+                    f"{self.header}-expires": expires,
+                    "payment-response": encode_header(
+                        {
+                            "success": True,
+                            "transaction": result.get("tx") or ref or "",
+                            "network": payment.get("network") or "",
+                            **({"payer": result["payer"]} if result.get("payer") else {}),
+                        }
+                    ),
+                },
             )
 
+        self._emit("challenge", user_agent=ua, quote_id=quote_id)
         if wants_html(request.header("accept")):
-            return self._html(self.page(self.page_ctx(asked)), 402)
-        return self._json(self.receipt(asked, error=f"Payment required for training crawlers. Read {self.buy_url} for how."), 402)
+            page = self._html(self.page(self.page_ctx(asked)), 402)
+            if self.enabled:
+                page.headers["payment-required"] = self._required(self.offer(asked), asked)
+            return page
+        return self._ask(asked, f"Payment required for training crawlers. Read {self.buy_url} for how.")
 
     # -- the gate ---------------------------------------------------------
 
@@ -853,9 +967,10 @@ class Gateway:
             return None
         token = self._pass_from(request)
         if token and read_pass(token, self.secret, int(self.now())) is not None:
+            self._emit("pass_use", user_agent=request.header("user-agent") or "")
             return None
         return self.sell(request)
 
     def needs_io(self, request: Request) -> bool:
         """Whether handling this request may call CoinPay (only a proof does). For async adapters."""
-        return request.header("x-payment") is not None
+        return request.header("payment-signature") is not None or request.header("x-payment") is not None
