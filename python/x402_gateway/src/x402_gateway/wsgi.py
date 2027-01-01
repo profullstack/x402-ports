@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .core import Gateway, Request
 
-_REASONS = {200: "OK", 402: "Payment Required", 403: "Forbidden"}
+_REASONS = {200: "OK", 402: "Payment Required", 403: "Forbidden", 503: "Service Unavailable"}
 
 
 def request_from_environ(environ: Any) -> Request:
