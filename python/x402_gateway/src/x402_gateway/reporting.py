@@ -72,7 +72,7 @@ class Reporter:
         if kind == "recovered":
             self.on_sale(event["sale"])
         elif kind == "challenge":
-            self._count("eligible", actor)
+            # CrawlProof counts the opportunity once per quote, so a retry is not a second one.
             self._add({"type": "challenge", "at": _now(), "quoteId": event.get("quote_id"), "actor": actor, "sku": self.sku})
         elif kind in _COUNTED:
             self._count(str(kind), actor, event.get("network") or "")
